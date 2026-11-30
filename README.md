@@ -23,7 +23,7 @@
 
 ---
 
-## ✨ Key Features
+## Key Features
 
 - **Microsoft Entra ID Admin Sign-In:**
   - Interactive Browser (PKCE) & Device Code Flow via `@azure/msal-node`, with tokens and optional Client Secrets encrypted at rest via **Windows DPAPI** (`safeStorage`).
@@ -44,7 +44,7 @@
 
 ---
 
-## 📦 Installation
+## Installation
 
 ### Option 1: Windows `.msi` Installer (Recommended)
 1. Download the latest `ShareManager x.y.z.msi` from [GitHub Releases](https://github.com/jmeboypc/ShareManager/releases/latest).
@@ -67,7 +67,7 @@ The `.msi` will be output to `release/`.
 
 ---
 
-## 🔐 Entra ID Setup Guide
+## Entra ID Setup Guide
 
 ShareManager requires a **Microsoft Entra ID (Azure AD) App Registration** in your tenant:
 
@@ -96,7 +96,7 @@ ShareManager requires a **Microsoft Entra ID (Azure AD) App Registration** in yo
 
 ---
 
-## 🚀 How to Use
+## How to Use
 
 1. **Select Source Data (Left Pane):**
    - Click any local/mapped drive pill (`C:`, `Z:`, etc.), click **Browse…**, or type a UNC path like `\\NAS01\DepartmentShares` into the address bar.
