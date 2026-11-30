@@ -1,6 +1,6 @@
 {
   "name": "sharemanager",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Sysadmin GUI for reliably copying data between SAN/NAS shared drives and SharePoint / OneDrive",
   "author": "jruss.co.uk",
   "homepage": "https://jruss.co.uk",

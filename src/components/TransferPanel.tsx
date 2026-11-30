@@ -258,6 +258,11 @@ export function TransferPanel({
           {/* Per-File Queue */}
           {expanded && (
             <div className="max-h-40 overflow-auto border-t border-white/10 bg-slate-950/35">
+              {snapshot.totalFiles > snapshot.files.length && (
+                <div className="border-b border-white/6 bg-white/[0.03] px-3 py-1 text-[11px] text-slate-400">
+                  Showing active &amp; recent {snapshot.files.length} of {snapshot.totalFiles.toLocaleString()} total files
+                </div>
+              )}
               <table className="w-full text-left text-xs">
                 <tbody className="divide-y divide-white/6">
                   {snapshot.files.map((f) => (

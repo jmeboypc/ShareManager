@@ -1,11 +1,17 @@
 const fs = require('fs');
 const path = require('path');
 const localFs = require('./localFs.cjs');
-const graphAuth = require('./graphAuth.cjs');
 const graphClient = require('./graphClient.cjs');
 
-const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MiB (multiple of 320 KiB for Graph API)
+const CHUNK_SIZE = 10 * 1024 * 1024; // 10 MiB (exact multiple of 320 KiB for Graph API)
 const SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024; // 4 MiB
+const CONCURRENCY = 3; // Parallel file workers for high-volume 100GB+ transfers
+const MAX_RETRIES = 6;
+const REQUEST_TIMEOUT_MS = 120_000;
+const EMIT_THROTTLE_MS = 200;
+const UI_FILE_WINDOW = 150;
+
+const JUNK_FILE_NAMES = new Set(['thumbs.db', 'desktop.ini', '.ds_store']);
 
 let activeJob = null;
 
@@ -19,12 +25,82 @@ async function waitWhilePaused(job) {
   }
 }
 
+function isJunkFile(name) {
+  const lower = String(name || '').toLowerCase();
+  return JUNK_FILE_NAMES.has(lower) || lower.startsWith('~$');
+}
+
+function getRetryDelayMs(res, attempt) {
+  const retryAfter = res?.headers?.get('retry-after');
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(120_000, seconds * 1000 + 250);
+    }
+  }
+  const jitter = Math.floor(Math.random() * 500);
+  return Math.min(60_000, 1000 * Math.pow(2, attempt) + jitter);
+}
+
+async function fetchWithTimeout(url, options = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function computeRollingSpeed(job) {
+  const now = Date.now();
+  const cutoff = now - 10_000; // 10-second rolling window
+  job.speedSamples = job.speedSamples.filter((s) => s.t >= cutoff);
+  if (job.speedSamples.length === 0) return 0;
+  const bytes = job.speedSamples.reduce((acc, s) => acc + s.b, 0);
+  const spanMs = Math.max(500, now - job.speedSamples[0].t);
+  return Math.round((bytes / spanMs) * 1000);
+}
+
+function recordBytesTransferred(job, bytes) {
+  if (bytes <= 0) return;
+  job.transferredBytes += bytes;
+  job.speedSamples.push({ t: Date.now(), b: bytes });
+}
+
+function selectVisibleFiles(files) {
+  if (files.length <= UI_FILE_WINDOW) return files;
+  const uploading = [];
+  const failed = [];
+  const recent = [];
+
+  for (const f of files) {
+    if (f.status === 'uploading') uploading.push(f);
+    else if (f.status === 'failed') failed.push(f);
+  }
+  const remainingSlots = Math.max(0, UI_FILE_WINDOW - uploading.length - failed.length);
+  if (remainingSlots > 0) {
+    for (let i = files.length - 1; i >= 0 && recent.length < remainingSlots; i--) {
+      const f = files[i];
+      if (f.status !== 'uploading' && f.status !== 'failed') {
+        recent.push(f);
+      }
+    }
+    recent.reverse();
+  }
+  return [...uploading, ...failed.slice(0, 40), ...recent].slice(0, UI_FILE_WINDOW);
+}
+
 function buildProgressSnapshot(job) {
   const now = Date.now();
   const elapsedMs = Math.max(1, now - job.startedAt - job.pausedDurationMs);
   const elapsedSeconds = Math.floor(elapsedMs / 1000);
   const speedBytesPerSec =
-    job.transferredBytes > 0 ? Math.round((job.transferredBytes / elapsedMs) * 1000) : 0;
+    job.status === 'running'
+      ? computeRollingSpeed(job)
+      : job.transferredBytes > 0
+      ? Math.round((job.transferredBytes / elapsedMs) * 1000)
+      : 0;
   const remainingBytes = Math.max(0, job.totalBytes - job.transferredBytes);
   const etaSeconds =
     speedBytesPerSec > 0 ? Math.ceil(remainingBytes / speedBytesPerSec) : null;
@@ -49,8 +125,8 @@ function buildProgressSnapshot(job) {
     speedBytesPerSec,
     etaSeconds,
     elapsedSeconds,
-    warnings: job.warnings,
-    files: job.files.map((f) => ({
+    warnings: job.warnings.slice(0, 50),
+    files: selectVisibleFiles(job.files).map((f) => ({
       id: f.id,
       name: f.name,
       relativePath: f.relativePath,
@@ -64,6 +140,29 @@ function buildProgressSnapshot(job) {
   };
 }
 
+function createThrottledEmitter(job, onProgress) {
+  let lastEmit = 0;
+  let pendingTimer = null;
+
+  return (force = false) => {
+    const now = Date.now();
+    if (force || now - lastEmit >= EMIT_THROTTLE_MS) {
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
+      lastEmit = now;
+      onProgress(buildProgressSnapshot(job));
+    } else if (!pendingTimer) {
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        lastEmit = Date.now();
+        onProgress(buildProgressSnapshot(job));
+      }, EMIT_THROTTLE_MS);
+    }
+  };
+}
+
 async function uploadFileLive(job, fileEntry, targetParentId, conflictBehavior, emit) {
   const fileSize = fileEntry.size;
   const fileName = encodeURIComponent(fileEntry.name);
@@ -73,7 +172,6 @@ async function uploadFileLive(job, fileEntry, targetParentId, conflictBehavior, 
       : `/drives/${encodeURIComponent(job.driveId)}/items/${encodeURIComponent(targetParentId)}:/${fileName}:`;
 
   if (fileSize < SIMPLE_UPLOAD_LIMIT) {
-    const token = await graphClient.getTokenForDrive(job.driveId);
     const buffer = await fs.promises.readFile(fileEntry.localPath);
     const conflictParam =
       conflictBehavior === 'skip'
@@ -81,41 +179,66 @@ async function uploadFileLive(job, fileEntry, targetParentId, conflictBehavior, 
         : conflictBehavior === 'rename'
         ? 'rename'
         : 'replace';
-
     const url = `${graphClient.GRAPH_BASE}${basePath}/content?@microsoft.graph.conflictBehavior=${conflictParam}`;
-    const res = await fetch(url, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/octet-stream',
-      },
-      body: buffer,
-    });
 
-    if (res.status === 409 && conflictBehavior === 'skip') {
-      fileEntry.status = 'skipped';
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      await waitWhilePaused(job);
+      if (job.cancelled) throw new Error('Transfer cancelled by administrator');
+
+      const token = await graphClient.getTokenForDrive(job.driveId);
+      let res;
+      try {
+        res = await fetchWithTimeout(url, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/octet-stream',
+          },
+          body: buffer,
+        });
+      } catch (netErr) {
+        if (attempt < MAX_RETRIES && !job.cancelled) {
+          fileEntry.retries += 1;
+          emit();
+          await sleep(getRetryDelayMs(null, attempt));
+          continue;
+        }
+        throw netErr;
+      }
+
+      if (res.status === 409 && conflictBehavior === 'skip') {
+        fileEntry.status = 'skipped';
+        fileEntry.percent = 100;
+        job.skippedFiles += 1;
+        recordBytesTransferred(job, fileSize);
+        emit();
+        return;
+      }
+
+      const retryable = res.status === 429 || res.status === 401 || res.status >= 500;
+      if (!res.ok && retryable && attempt < MAX_RETRIES) {
+        fileEntry.retries += 1;
+        emit();
+        await sleep(getRetryDelayMs(res, attempt));
+        continue;
+      }
+
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`Upload failed (${res.status}): ${text.slice(0, 180)}`);
+      }
+
+      fileEntry.transferredBytes = fileSize;
       fileEntry.percent = 100;
-      job.skippedFiles += 1;
-      job.transferredBytes += fileSize;
+      fileEntry.status = 'completed';
+      recordBytesTransferred(job, fileSize);
+      job.completedFiles += 1;
       emit();
       return;
     }
-
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`Upload failed (${res.status}): ${text.slice(0, 180)}`);
-    }
-
-    fileEntry.transferredBytes = fileSize;
-    fileEntry.percent = 100;
-    fileEntry.status = 'completed';
-    job.transferredBytes += fileSize;
-    job.completedFiles += 1;
-    emit();
-    return;
   }
 
-  // Large file (>= 4 MB): Resumable Upload Session
+  // Large file (>= 4 MB): Resumable Upload Session with 10 MiB chunks
   const sessionBody = {
     item: {
       '@microsoft.graph.conflictBehavior':
@@ -129,21 +252,30 @@ async function uploadFileLive(job, fileEntry, targetParentId, conflictBehavior, 
   };
 
   let session;
-  try {
-    session = await graphClient.graphFetch(`${basePath}/createUploadSession`, {
-      method: 'POST',
-      body: JSON.stringify(sessionBody),
-    });
-  } catch (err) {
-    if (err.status === 409 && conflictBehavior === 'skip') {
-      fileEntry.status = 'skipped';
-      fileEntry.percent = 100;
-      job.skippedFiles += 1;
-      job.transferredBytes += fileSize;
-      emit();
-      return;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      session = await graphClient.graphFetch(`${basePath}/createUploadSession`, {
+        method: 'POST',
+        body: JSON.stringify(sessionBody),
+      });
+      break;
+    } catch (err) {
+      if (err.status === 409 && conflictBehavior === 'skip') {
+        fileEntry.status = 'skipped';
+        fileEntry.percent = 100;
+        job.skippedFiles += 1;
+        recordBytesTransferred(job, fileSize);
+        emit();
+        return;
+      }
+      if ((err.status === 429 || err.status >= 500) && attempt < MAX_RETRIES) {
+        fileEntry.retries += 1;
+        emit();
+        await sleep(getRetryDelayMs(null, attempt));
+        continue;
+      }
+      throw err;
     }
-    throw err;
   }
 
   const uploadUrl = session.uploadUrl;
@@ -158,11 +290,10 @@ async function uploadFileLive(job, fileEntry, targetParentId, conflictBehavior, 
       const buf = Buffer.alloc(len);
       await handle.read(buf, 0, len, offset);
 
-      let attempt = 0;
       let chunkDone = false;
-      while (!chunkDone) {
+      for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
         try {
-          const res = await fetch(uploadUrl, {
+          const res = await fetchWithTimeout(uploadUrl, {
             method: 'PUT',
             headers: {
               'Content-Length': String(len),
@@ -170,35 +301,36 @@ async function uploadFileLive(job, fileEntry, targetParentId, conflictBehavior, 
             },
             body: buf,
           });
-          if (!res.ok && res.status !== 202 && res.status !== 201 && res.status !== 200) {
-            const errTxt = await res.text();
-            const retryable = res.status === 429 || res.status >= 500;
-            if (retryable && attempt < 3) {
-              attempt += 1;
-              fileEntry.retries += 1;
-              emit();
-              await sleep(1000 * Math.pow(2, attempt));
-              continue;
-            }
-            throw new Error(`Chunk failed (${res.status}): ${errTxt.slice(0, 160)}`);
+          if (res.ok || res.status === 202 || res.status === 201 || res.status === 200) {
+            chunkDone = true;
+            break;
           }
-          chunkDone = true;
-        } catch (err) {
-          if (attempt < 3 && !job.cancelled) {
-            attempt += 1;
+          const retryable = res.status === 429 || res.status >= 500;
+          if (retryable && attempt < MAX_RETRIES) {
             fileEntry.retries += 1;
             emit();
-            await sleep(1000 * Math.pow(2, attempt));
+            await sleep(getRetryDelayMs(res, attempt));
+            continue;
+          }
+          const errTxt = await res.text();
+          throw new Error(`Chunk failed (${res.status}): ${errTxt.slice(0, 160)}`);
+        } catch (err) {
+          if (attempt < MAX_RETRIES && !job.cancelled) {
+            fileEntry.retries += 1;
+            emit();
+            await sleep(getRetryDelayMs(null, attempt));
           } else {
             throw err;
           }
         }
       }
 
+      if (!chunkDone) throw new Error('Chunk upload exhausted retries');
+
       offset += len;
       fileEntry.transferredBytes = offset;
       fileEntry.percent = Math.min(100, Math.round((offset / fileSize) * 100));
-      job.transferredBytes += len;
+      recordBytesTransferred(job, len);
       emit();
     }
 
@@ -211,12 +343,38 @@ async function uploadFileLive(job, fileEntry, targetParentId, conflictBehavior, 
   }
 }
 
-async function startTransfer({ sourcePaths, driveId, destinationParentId, destinationLabel, conflictBehavior }, onProgress) {
+async function runWorkerPool(items, concurrency, workerFn) {
+  let cursor = 0;
+  async function next() {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      await workerFn(items[idx]);
+    }
+  }
+  const workers = Array.from({ length: Math.min(concurrency, Math.max(1, items.length)) }, () =>
+    next()
+  );
+  await Promise.all(workers);
+}
+
+async function startTransfer(
+  { sourcePaths, driveId, destinationParentId, destinationLabel, conflictBehavior },
+  onProgress
+) {
   if (activeJob && activeJob.status === 'running') {
     throw new Error('A transfer job is already running. Pause or cancel it first.');
   }
 
-  const { files, warnings } = await localFs.collectFilesRecursive(sourcePaths);
+  const { files: rawFiles, warnings } = await localFs.collectFilesRecursive(sourcePaths);
+  const files = [];
+  for (const f of rawFiles) {
+    if (isJunkFile(f.name)) {
+      warnings.push(`Skipped system/lock file: ${f.relativePath}`);
+    } else {
+      files.push(f);
+    }
+  }
+
   const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
 
   const job = {
@@ -231,6 +389,7 @@ async function startTransfer({ sourcePaths, driveId, destinationParentId, destin
     pausedAt: null,
     pausedDurationMs: 0,
     startedAt: Date.now(),
+    speedSamples: [],
     totalFiles: files.length,
     completedFiles: 0,
     failedFiles: 0,
@@ -253,18 +412,28 @@ async function startTransfer({ sourcePaths, driveId, destinationParentId, destin
   };
 
   activeJob = job;
-  const emit = () => onProgress(buildProgressSnapshot(job));
-  emit();
+  const emit = createThrottledEmitter(job, onProgress);
+  emit(true);
 
   (async () => {
-    const folderCache = new Map();
-    folderCache.set('', job.destinationParentId);
+    const folderPromiseCache = new Map();
+    folderPromiseCache.set('', Promise.resolve(job.destinationParentId));
 
-    for (const fileEntry of job.files) {
+    const getOrCreateFolder = (relDir) => {
+      if (!folderPromiseCache.has(relDir)) {
+        folderPromiseCache.set(
+          relDir,
+          graphClient.ensureFolderPath(job.driveId, job.destinationParentId, relDir)
+        );
+      }
+      return folderPromiseCache.get(relDir);
+    };
+
+    await runWorkerPool(job.files, CONCURRENCY, async (fileEntry) => {
       await waitWhilePaused(job);
       if (job.cancelled) {
         fileEntry.status = 'cancelled';
-        continue;
+        return;
       }
 
       fileEntry.status = 'uploading';
@@ -273,17 +442,7 @@ async function startTransfer({ sourcePaths, driveId, destinationParentId, destin
       try {
         const relDir = path.posix.dirname(fileEntry.relativePath.replace(/\\/g, '/'));
         const normalizedRelDir = relDir === '.' ? '' : relDir;
-        let targetParentId = folderCache.get(normalizedRelDir);
-
-        if (!targetParentId) {
-          targetParentId = await graphClient.ensureFolderPath(
-            job.driveId,
-            job.destinationParentId,
-            normalizedRelDir
-          );
-          folderCache.set(normalizedRelDir, targetParentId);
-        }
-
+        const targetParentId = await getOrCreateFolder(normalizedRelDir);
         await uploadFileLive(job, fileEntry, targetParentId, job.conflictBehavior, emit);
       } catch (err) {
         if (job.cancelled) {
@@ -295,14 +454,14 @@ async function startTransfer({ sourcePaths, driveId, destinationParentId, destin
         }
         emit();
       }
-    }
+    });
 
     job.status = job.cancelled
       ? 'cancelled'
       : job.failedFiles > 0
       ? 'completed_with_errors'
       : 'completed';
-    emit();
+    emit(true);
   })();
 
   return buildProgressSnapshot(job);
@@ -397,7 +556,7 @@ async function downloadFileLive(job, fileEntry, targetLocalDir, conflictBehavior
       fileEntry.status = 'skipped';
       fileEntry.percent = 100;
       job.skippedFiles += 1;
-      job.transferredBytes += fileEntry.size;
+      recordBytesTransferred(job, fileEntry.size);
       emit();
       return;
     }
@@ -406,22 +565,29 @@ async function downloadFileLive(job, fileEntry, targetLocalDir, conflictBehavior
     }
   }
 
-  const token = await graphClient.getTokenForDrive(job.driveId);
   const url = `${graphClient.GRAPH_BASE}/drives/${encodeURIComponent(
     job.driveId
   )}/items/${encodeURIComponent(fileEntry.itemId)}/content`;
 
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-
-  if (!res.ok) {
+  let res;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    const token = await graphClient.getTokenForDrive(job.driveId);
+    res = await fetchWithTimeout(url, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) break;
+    const retryable = res.status === 429 || res.status === 401 || res.status >= 500;
+    if (retryable && attempt < MAX_RETRIES) {
+      fileEntry.retries += 1;
+      emit();
+      await sleep(getRetryDelayMs(res, attempt));
+      continue;
+    }
     const text = await res.text();
     throw new Error(`Download failed (${res.status}): ${text.slice(0, 180)}`);
   }
 
-  const totalSize =
-    fileEntry.size || Number(res.headers.get('content-length') || 0);
+  const totalSize = fileEntry.size || Number(res.headers.get('content-length') || 0);
   const writeStream = fs.createWriteStream(destPath);
   const reader = res.body.getReader();
 
@@ -443,7 +609,7 @@ async function downloadFileLive(job, fileEntry, targetLocalDir, conflictBehavior
         fileEntry.transferredBytes = received;
         fileEntry.percent =
           totalSize > 0 ? Math.min(100, Math.round((received / totalSize) * 100)) : 100;
-        job.transferredBytes += value.length;
+        recordBytesTransferred(job, value.length);
         emit();
       }
     }
@@ -487,6 +653,7 @@ async function startDownload(
     pausedAt: null,
     pausedDurationMs: 0,
     startedAt: Date.now(),
+    speedSamples: [],
     totalFiles: files.length,
     completedFiles: 0,
     failedFiles: 0,
@@ -509,15 +676,15 @@ async function startDownload(
   };
 
   activeJob = job;
-  const emit = () => onProgress(buildProgressSnapshot(job));
-  emit();
+  const emit = createThrottledEmitter(job, onProgress);
+  emit(true);
 
   (async () => {
-    for (const fileEntry of job.files) {
+    await runWorkerPool(job.files, CONCURRENCY, async (fileEntry) => {
       await waitWhilePaused(job);
       if (job.cancelled) {
         fileEntry.status = 'cancelled';
-        continue;
+        return;
       }
 
       fileEntry.status = 'uploading';
@@ -541,14 +708,14 @@ async function startDownload(
         }
         emit();
       }
-    }
+    });
 
     job.status = job.cancelled
       ? 'cancelled'
       : job.failedFiles > 0
       ? 'completed_with_errors'
       : 'completed';
-    emit();
+    emit(true);
   })();
 
   return buildProgressSnapshot(job);
