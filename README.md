@@ -10,8 +10,8 @@
 
 <p align="center">
   <a href="https://github.com/jmeboypc/ShareManager/releases/latest">Download Latest .msi</a> •
-  <a href="#-entra-id-setup-guide">Entra ID Setup</a> •
-  <a href="#-how-to-use">Usage Guide</a> •
+  <a href="#entra-id-setup-guide">Entra ID Setup</a> •
+  <a href="#how-to-use">Usage Guide</a> •
   <a href="LICENSE.txt">Terms &amp; Conditions</a>
 </p>
 
