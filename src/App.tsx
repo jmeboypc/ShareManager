@@ -7,6 +7,7 @@ import { PreviewInspector } from './components/PreviewInspector';
 import { TermsModal } from './components/TermsModal';
 import { TopBar } from './components/TopBar';
 import { TransferPanel } from './components/TransferPanel';
+import { TransferSummaryModal } from './components/TransferSummaryModal';
 import { Aurora } from './components/reactbits/Aurora';
 import type {
   AuthState,
@@ -67,6 +68,7 @@ export function App() {
   // Transfer Engine state
   const [conflictBehavior, setConflictBehavior] = useState<'replace' | 'rename' | 'skip'>('replace');
   const [transferSnapshot, setTransferSnapshot] = useState<TransferSnapshot | null>(null);
+  const [summarySnapshot, setSummarySnapshot] = useState<TransferSnapshot | null>(null);
 
   // Load initial auth state & subscribe to auto-updater
   useEffect(() => {
@@ -210,8 +212,10 @@ export function App() {
       setTransferSnapshot(snap);
       if (
         snap.status === 'completed' ||
-        snap.status === 'completed_with_errors'
+        snap.status === 'completed_with_errors' ||
+        snap.status === 'cancelled'
       ) {
+        setSummarySnapshot(snap);
         if (snap.jobId.startsWith('dl-')) {
           if (localPath) navigateLocal(localPath);
         } else {
@@ -524,8 +528,25 @@ export function App() {
               window.shareManager.exportTransferLog(transferSnapshot.files);
             }
           }}
+          onClear={() => {
+            setTransferSnapshot(null);
+            setSummarySnapshot(null);
+          }}
         />
       </main>
+
+      <TransferSummaryModal
+        snapshot={summarySnapshot}
+        onExportLog={() => {
+          if (summarySnapshot) {
+            window.shareManager.exportTransferLog(summarySnapshot.files);
+          }
+        }}
+        onConfirmContinue={() => {
+          setSummarySnapshot(null);
+          setTransferSnapshot(null);
+        }}
+      />
 
       <AuthModal
         open={authModalOpen}

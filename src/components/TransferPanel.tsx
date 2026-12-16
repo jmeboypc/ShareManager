@@ -31,6 +31,7 @@ interface TransferPanelProps {
   onResume: () => void;
   onCancel: () => void;
   onExportLog: () => void;
+  onClear: () => void;
 }
 
 export function TransferPanel({
@@ -45,6 +46,7 @@ export function TransferPanel({
   onResume,
   onCancel,
   onExportLog,
+  onClear,
 }: TransferPanelProps) {
   const [expanded, setExpanded] = useState(true);
 
@@ -216,14 +218,23 @@ export function TransferPanel({
                   </button>
                 )}
                 {!isActive && (
-                  <button
-                    type="button"
-                    onClick={onExportLog}
-                    className="flex items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:bg-white/12"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    Export CSV
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={onExportLog}
+                      className="flex items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:bg-white/12"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Export CSV
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onClear}
+                      className="rounded-lg border border-indigo-400/30 bg-indigo-500/20 px-2.5 py-1 text-xs font-semibold text-indigo-100 transition hover:bg-indigo-500/30"
+                    >
+                      New Transfer
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
@@ -244,11 +255,11 @@ export function TransferPanel({
             <div className="mt-2.5 h-2.5 w-full overflow-hidden rounded-full bg-slate-950/60 p-0.5 ring-1 ring-white/10">
               <div
                 className={`h-full rounded-full transition-all duration-300 ${snapshot.status === 'completed'
-                    ? 'bg-gradient-to-r from-emerald-500 to-teal-400 shadow-[0_0_12px_rgba(16,185,129,0.6)]'
-                    : snapshot.status === 'cancelled' ||
-                      snapshot.status === 'completed_with_errors'
-                      ? 'bg-amber-500'
-                      : 'bg-gradient-to-r from-indigo-500 to-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.6)]'
+                  ? 'bg-gradient-to-r from-emerald-500 to-teal-400 shadow-[0_0_12px_rgba(16,185,129,0.6)]'
+                  : snapshot.status === 'cancelled' ||
+                    snapshot.status === 'completed_with_errors'
+                    ? 'bg-amber-500'
+                    : 'bg-gradient-to-r from-indigo-500 to-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.6)]'
                   }`}
                 style={{ width: `${snapshot.overallPercent}%` }}
               />
@@ -297,10 +308,10 @@ export function TransferPanel({
                           <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/10">
                             <div
                               className={`h-full rounded-full ${f.status === 'failed'
-                                  ? 'bg-rose-500'
-                                  : f.status === 'completed'
-                                    ? 'bg-emerald-400'
-                                    : 'bg-sky-400'
+                                ? 'bg-rose-500'
+                                : f.status === 'completed'
+                                  ? 'bg-emerald-400'
+                                  : 'bg-sky-400'
                                 }`}
                               style={{ width: `${f.percent}%` }}
                             />
